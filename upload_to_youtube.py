@@ -8,7 +8,7 @@ import time
 import shutil
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 import google_auth_httplib2
@@ -18,7 +18,9 @@ from googleapiclient.http import MediaFileUpload
 from googleapiclient.errors import HttpError
 from google_auth_oauthlib.flow import InstalledAppFlow
 from google.auth.exceptions import RefreshError
-from google.oauth2.credentials import Credentials
+from google.auth.credentials import Credentials as GoogleCredentials
+from google.auth.external_account_authorized_user import Credentials as ExternalAccountCredentials
+from google.oauth2.credentials import Credentials as OAuthCredentials
 from google.auth.transport.requests import Request
 
 
@@ -107,11 +109,11 @@ def validate_client_secret(client_secret: Path) -> None:
     )
 
 
-def get_credentials(uploader_dir: Path) -> Credentials:
+def get_credentials(uploader_dir: Path) -> OAuthCredentials | ExternalAccountCredentials:
     token_path = uploader_dir / "token.json"
     creds = None
     if token_path.exists():
-        creds = Credentials.from_authorized_user_file(str(token_path), SCOPES)
+        creds = OAuthCredentials.from_authorized_user_file(str(token_path), SCOPES)
 
     if not creds or not creds.valid:
         try:
@@ -142,6 +144,26 @@ def auth_bootstrap(uploader_dir: Path) -> None:
 
 def get_file_state(state: dict, rel_key: str) -> dict:
     return state.setdefault("files", {}).setdefault(rel_key, {})
+
+
+def file_identity(path: str | Path) -> str:
+    """Identify a video by its dated-folder-relative path, independent of drive letter."""
+    parts = PureWindowsPath(str(path)).parts
+    folder_index = next(
+        (i for i, part in enumerate(parts) if DATE_FOLDER_RE.match(part)),
+        None,
+    )
+    if folder_index is None:
+        return str(PureWindowsPath(str(path))).casefold()
+    return "\\".join(parts[folder_index:]).casefold()
+
+
+def build_state_file_index(files: dict[str, dict[str, object]]) -> dict[str, str]:
+    index: dict[str, str] = {}
+    for key, value in files.items():
+        stored_path = value.get("path") if isinstance(value, dict) else None
+        index[file_identity(str(stored_path or key))] = key
+    return index
 
 
 def update_file_state(state: dict, state_path: Path, rel_key: str, **fields) -> None:
@@ -192,7 +214,7 @@ def format_playlist_title(folder_info: FolderInfo) -> str:
     return f"{folder_info.display_date} - {normalize_title(folder_info.title)}"
 
 
-def build_youtube_client(creds: Credentials, timeout_seconds: int):
+def build_youtube_client(creds: GoogleCredentials, timeout_seconds: int):
     http = httplib2.Http(timeout=timeout_seconds)
     # YouTube resumable uploads use HTTP 308 as a progress response, not a redirect.
     http.redirect_codes = frozenset(code for code in http.redirect_codes if code != 308)
@@ -515,14 +537,15 @@ def load_ignored_folders(uploader_dir: Path) -> set[str]:
 
 def build_upload_plan(
     folders: list[FolderInfo],
-    uploaded: dict[str, object],
+    uploaded: dict[str, dict[str, object]],
+    state_file_index: dict[str, str],
 ) -> list[FolderPlan]:
     plan: list[FolderPlan] = []
     for folder_info in folders:
         videos = iter_video_files(folder_info.path)
         pending: list[UploadItem] = []
         for index, video_path in enumerate(videos, start=1):
-            rel_key = str(video_path.resolve())
+            rel_key = state_file_index.get(file_identity(video_path), str(video_path.resolve()))
             title = format_title(index, folder_info)
             file_state = uploaded.get(rel_key, {})
             status = file_state.get("status")
@@ -682,7 +705,8 @@ def main() -> int:
     creds = get_credentials(uploader_dir)
     youtube = build_youtube_client(creds, args.request_timeout)
 
-    plan = build_upload_plan(folders, uploaded)
+    state_file_index = build_state_file_index(uploaded)
+    plan = build_upload_plan(folders, uploaded, state_file_index)
     if not plan:
         print("Nothing new to upload after checking your channel.")
         return 0
@@ -703,7 +727,7 @@ def main() -> int:
         print(f"Playlist ready: {folder_plan.playlist_title} -> {playlist_id}")
 
         for item in folder_plan.items:
-            rel_key = str(item.path.resolve())
+            rel_key = state_file_index.get(file_identity(item.path), str(item.path.resolve()))
             file_state = get_file_state(state, rel_key)
             existing_status = file_state.get("status")
             existing_video_id = file_state.get("video_id")
